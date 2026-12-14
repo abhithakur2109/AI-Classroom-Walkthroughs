@@ -67,9 +67,12 @@ summary{cursor:pointer;color:var(--muted);font-weight:600}
 const MODEL = 'gemini-3.1-flash-live-preview'; // fallback: gemini-2.5-flash-native-audio-preview-12-2025
 const SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbyJWtqEfWLwLqdfk6k_9QqTWpj6qtbvtWdFjMGN1WFyvE36KDUtE628pDC7Snq7NmWc/exec';
 const PIN = '1234';
-const GATE_IDLE = 0.025;  // mic level to count as speech when AI quiet
-const GATE_AI   = 0.07;   // higher bar to interrupt AI while it talks
-const HANG_FRAMES = 2;    // keep mic open ~0.5s after speech
+const VOICE_IDLE   = 0.012; // voice-band level to start talking (AI quiet)
+const VOICE_AI     = 0.03;  // higher bar to interrupt the AI
+const SUSTAIN_IDLE = 2;     // frames in a row (~0.13s) before the mic opens
+const SUSTAIN_AI   = 5;     // frames in a row (~0.32s) to interrupt the AI
+const HANG_FRAMES  = 8;     // keep mic open ~0.5s after speech
+const PREROLL      = 8;     // frames kept so the first word is not cut off
 let ROSTER = [];          // loaded from the Roster tab, spelling hint only
 
 const INTRO = 'These questions are district level. These questions help us understand how differentiated and personalized learning practices are showing up across classrooms and to monitor our progress toward the Purposeful Learning OKR strategy of empowering and supporting educators. DLT and ALT will have opportunities throughout the year to review this data, celebrate strengths, and evaluate progress.';
@@ -100,8 +103,8 @@ Accept answers given out of order and skip anything already answered, but still 
 STEP 1. Say: "Who is doing the walkthrough?" Get the admin name. Repeat it back and ask "right?". If he corrects you, accept it.
 STEP 2. Say: "Teacher name?" Get the teacher name. Repeat it back and ask "right?". Any name is allowed. Never read a roster aloud. Roster is only a spelling hint: ${ROSTER.length ? ROSTER.join(', ') : 'none'}. If what you heard is close to a roster name, use that spelling. If name unclear, ask him to spell it.
 STEP 3. Call show_card with card "intro". Do NOT read it aloud. Do not mention it.
-STEP 4. Call show_card with card "differentiated". Then say ONLY: "What evidence of differentiated instruction is visible?" Do NOT read the options aloud. They are on screen. He can answer by name or number, several allowed. Numbers: ${numbered(DIFF)}. If he says None, use ["None"].
-STEP 5. Call show_card with card "personalized". Then say ONLY: "What evidence of personalized learning is visible?" Do NOT read the options aloud. He can answer by name or number, several allowed. Numbers: ${numbered(PERS)}. If he says None, use ["None"].
+STEP 4. Call show_card with card "differentiated". Then say ONLY: "What evidence of differentiated instruction is visible? You can say the name or the number of each one that applies, or say none." Do NOT read the options aloud. They are on screen. Numbers: ${numbered(DIFF)}. If he says None, use ["None"].
+STEP 5. Call show_card with card "personalized". Then say ONLY: "What evidence of personalized learning is visible? You can say the name or the number of each one that applies, or say none." Do NOT read the options aloud. They are on screen. Numbers: ${numbered(PERS)}. If he says None, use ["None"].
 STEP 6. Call show_card with card "example". Then say ONLY: "See an inspiring example? Share a brief overview." He talks free-form. Store what he says in a clean sentence or two. If he says None, store "None".
 STEP 7. Call show_card with card "feedback". Then say ONLY: "Any 30-second feedback for the teacher?" He talks. Keep his words exactly as he said them. Remove only filler like um or uh. Do not add praise, do not rewrite, do not improve it. If he says None, store "None".
 STEP 8. Call show_card with card "additional". Then say ONLY: "Any additional information? This is not shared with the teacher." Store it as he said it. If he says None, store "None".
@@ -297,23 +300,46 @@ async function start(){
   }catch(e){ setStatus('Mic blocked','err'); return; }
   micCtx = new AudioContext({sampleRate:16000});
   const src = micCtx.createMediaStreamSource(stream);
-  proc = micCtx.createScriptProcessor(4096,1,1);
+  // voice-band meter: only 300-3400 Hz counts, so thumps and hiss are ignored
+  const hp = micCtx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 300;
+  const lp = micCtx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 3400;
+  const an = micCtx.createAnalyser(); an.fftSize = 1024;
+  src.connect(hp); hp.connect(lp); lp.connect(an);
+  const mute = micCtx.createGain(); mute.gain.value = 0;
+  an.connect(mute); mute.connect(micCtx.destination);
+  const meter = new Float32Array(1024);
+  proc = micCtx.createScriptProcessor(1024,1,1);
   src.connect(proc); proc.connect(micCtx.destination);
 
-  let hang = 0;
+  const sendPcm = a => ws.send(JSON.stringify({realtimeInput:{audio:{data:b64(a.buffer),mimeType:'audio/pcm;rate=16000'}}}));
+  let hang = 0, run = 0, open = false;
+  const pre = [];
   proc.onaudioprocess = e => {
     if(!ws || ws.readyState !== 1 || !ws.ready) return;
     const f = e.inputBuffer.getChannelData(0);
+    an.getFloatTimeDomainData(meter);
     let sum = 0;
-    for(let i=0;i<f.length;i++) sum += f[i]*f[i];
-    const rms = Math.sqrt(sum / f.length);
-    const thr = active.length ? GATE_AI : GATE_IDLE;
-    if(rms > thr) hang = HANG_FRAMES; else if(hang > 0) hang--;
-    const i16 = new Int16Array(f.length); // zeros = silence when gate closed
-    if(hang > 0){
-      for(let i=0;i<f.length;i++) i16[i] = Math.max(-1,Math.min(1,f[i]))*32767;
+    for(let i=0;i<meter.length;i++) sum += meter[i]*meter[i];
+    const rms = Math.sqrt(sum / meter.length);
+    const aiTalking = active.length > 0;
+    const thr = aiTalking ? VOICE_AI : VOICE_IDLE;
+    const need = aiTalking ? SUSTAIN_AI : SUSTAIN_IDLE;
+    run = rms > thr ? run + 1 : 0;
+    const i16 = new Int16Array(f.length);
+    for(let i=0;i<f.length;i++) i16[i] = Math.max(-1,Math.min(1,f[i]))*32767;
+    if(open){
+      if(run > 0) hang = HANG_FRAMES; else hang--;
+      if(hang <= 0) open = false;
+    }else if(run >= need){
+      open = true; hang = HANG_FRAMES;
+      pre.forEach(sendPcm); pre.length = 0;
     }
-    ws.send(JSON.stringify({realtimeInput:{audio:{data:b64(i16.buffer),mimeType:'audio/pcm;rate=16000'}}}));
+    if(open){
+      sendPcm(i16);
+    }else{
+      pre.push(i16); if(pre.length > PREROLL) pre.shift();
+      sendPcm(new Int16Array(f.length)); // silence keeps the stream steady
+    }
   };
 
   await loadRoster();
